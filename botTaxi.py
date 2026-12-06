@@ -1,6 +1,9 @@
 import re
+import html
 import asyncio
-from telethon import TelegramClient, events
+from collections import OrderedDict
+from telethon import TelegramClient, events, errors
+from telethon.tl import types
 from telethon.sessions import StringSession
 
 # =================== TELEGRAM API ===================
@@ -17,7 +20,8 @@ client = TelegramClient(
     api_hash,
     device_model="PC 64bit",
     system_version="Windows 10",
-    app_version="Telegram 9.12.1"
+    app_version="Telegram 9.12.1",
+    entity_cache_limit=50000
 )
 # =================== SKIP CHAT ID ===================
 SKIP_CHAT_IDS = [
@@ -80,7 +84,9 @@ KEYWORDS = [
 KEYWORDS_RE = re.compile("|".join(re.escape(k) for k in KEYWORDS), re.IGNORECASE)
 
 # =================== TELEFON REGEX ===================
-PHONE_RE = re.compile(r'(\+?998[\d\-\s\(\)]{9,15}|9\d{8})')
+PHONE_RE = re.compile(
+    r'(?<!\d)(?:\+?998[\s\-\(\)]*(?:\d[\s\-\(\)]*){9}|\(?(?:9\d|88|7[017]|5[05]|33|20)\)?[\s\-]?\d{3}[\s\-]?\d{2}[\s\-]?\d{2})(?!\d)'
+)
 
 def normalize_phone(raw):
     digits = re.sub(r'\D', '', raw)
@@ -90,43 +96,119 @@ def normalize_phone(raw):
         return '+998' + digits
     return None
 
-# =================== HANDLER ===================
-@client.on(events.NewMessage(incoming=True))
-async def handler(event):
+def get_username(entity):
+    username = getattr(entity, 'username', None)
+    if username:
+        return username
+    for item in getattr(entity, 'usernames', None) or ():
+        if getattr(item, 'active', True) and getattr(item, 'username', None):
+            return item.username
+    return None
+
+def build_message_text(text, group_display, owner_display, phone_display, profile_link):
+    header = "🔈  <b>XAMROH TAXI</b>\n\n📝 <b></b> "
+    footer = (
+        f"\n\n📍  <b>Guruh:</b> {group_display}\n\n"
+        f"👤 <b></b> {owner_display}\n\n"
+        f"📞 <b></b> {phone_display}\n\n"
+        f"👉🏻 <b></b> {profile_link}"
+    )
+    max_body_len = 4096 - len(header) - len(footer)
+    safe_text = html.escape(text)
+    if len(safe_text) > max_body_len:
+        limit = max(0, max_body_len - 3)
+        trimmed = text[:limit]
+        while trimmed and len(html.escape(trimmed)) + 3 > max_body_len:
+            trimmed = trimmed[:-1]
+        safe_text = (html.escape(trimmed) + "...") if max_body_len >= 3 else ""
+    return header + safe_text + footer
+
+# =================== STATE & QUEUE ===================
+SEND_INTERVAL = 3.1
+SYNC_INTERVAL = 25
+MAX_PROCESSED_CACHE = 10000
+
+send_queue = None
+last_top_msg = {}
+processed_msgs = OrderedDict()
+
+def mark_processed(chat_id, msg_id):
+    key = (chat_id, msg_id)
+    if key in processed_msgs:
+        return False
+    processed_msgs[key] = True
+    if len(processed_msgs) > MAX_PROCESSED_CACHE:
+        processed_msgs.popitem(last=False)
+    return True
+
+async def process_message(msg):
     try:
-        if not (event.is_group or event.is_channel):
+        if not isinstance(msg, types.Message):
+            return
+        if not (msg.is_group or msg.is_channel):
             return
 
-        chat_id = event.chat_id
-        if chat_id in SKIP_CHAT_IDS:
+        chat_id = msg.chat_id
+        if not chat_id:
             return
 
-        text = event.raw_text
+        if msg.id > last_top_msg.get(chat_id, 0):
+            last_top_msg[chat_id] = msg.id
+
+        if chat_id in SKIP_CHAT_IDS or getattr(msg, 'out', False):
+            return
+
+        if not mark_processed(chat_id, msg.id):
+            return
+
+        text = msg.raw_text
         if not text or not KEYWORDS_RE.search(text):
             return
 
-        chat, sender = await asyncio.gather(
-            event.get_chat(),
-            event.get_sender()
-        )
+        try:
+            chat = await msg.get_chat()
+        except Exception:
+            chat = getattr(msg, 'chat', None)
 
-        group_name = getattr(chat, 'title', 'Nomaʼlum guruh')
-        if getattr(chat, 'username', None):
-            group_link = f"https://t.me/{chat.username}/{event.id}"
-            group_display = f"<a href='{group_link}'>{group_name}</a>"
+        try:
+            sender = await msg.get_sender()
+        except Exception:
+            sender = getattr(msg, 'sender', None)
+
+        group_name = getattr(chat, 'title', None) or 'Nomaʼlum guruh'
+        safe_group_name = html.escape(group_name)
+        chat_username = get_username(chat)
+        if chat_username:
+            group_link = f"https://t.me/{chat_username}/{msg.id}"
+            group_display = f"<a href='{group_link}'>{safe_group_name}</a>"
+        elif isinstance(chat, types.Channel) or str(chat_id).startswith('-100'):
+            internal_id = getattr(chat, 'id', None) or str(chat_id).replace('-100', '', 1)
+            group_link = f"https://t.me/c/{internal_id}/{msg.id}"
+            group_display = f"<a href='{group_link}'>{safe_group_name}</a>"
         else:
-            group_display = group_name
+            group_display = safe_group_name
 
-        username = getattr(sender, 'username', None)
-        owner_display = f"@{username}" if username else "Berkitilgan"
+        username = get_username(sender)
+        owner_display = f"@{html.escape(username)}" if username else "Berkitilgan"
 
-        sender_id = getattr(sender, 'id', None)
-        profile_link = (
-            f"<a href='tg://user?id={sender_id}'>Profilga o‘tish</a>"
-            if sender_id else "Berkitilgan"
+        raw_sender_id = getattr(sender, 'id', None) or getattr(msg, 'sender_id', None)
+        is_user_sender = (
+            isinstance(sender, types.User)
+            or (raw_sender_id and raw_sender_id > 0 and not isinstance(sender, (types.Channel, types.Chat)))
         )
+        if is_user_sender and raw_sender_id:
+            profile_link = f"<a href='tg://user?id={raw_sender_id}'>Profilga o‘tish</a>"
+        elif username:
+            profile_link = f"<a href='https://t.me/{username}'>Profilga o‘tish</a>"
+        else:
+            profile_link = "Berkitilgan"
 
-        phone = normalize_phone(sender.phone) if sender.phone else None
+        sender_phone = getattr(sender, 'phone', None)
+        phone = normalize_phone(sender_phone) if sender_phone else None
+        if not phone and getattr(msg, 'contact', None):
+            contact_phone = getattr(msg.contact, 'phone_number', None)
+            if contact_phone:
+                phone = normalize_phone(contact_phone)
         if not phone:
             for m in PHONE_RE.finditer(text):
                 phone = normalize_phone(m.group(0))
@@ -135,27 +217,111 @@ async def handler(event):
 
         phone_display = phone if phone else "Berkitilgan"
 
-        message_text = (
-            f"🔈  <b>XAMROH TAXI</b>\n\n"
-            f"📝 <b></b> {text}\n\n"
-            f"📍  <b>Guruh:</b> {group_display}\n\n"
-            f"👤 <b></b> {owner_display}\n\n"
-            f"📞 <b></b> {phone_display}\n\n"
-            f"👉🏻 <b></b> {profile_link}"
+        message_text = build_message_text(
+            text, group_display, owner_display, phone_display, profile_link
         )
 
         for target_id in TARGET_CHAT_IDS:
-            await client.send_message(
-                target_id,
-                message_text,
-                parse_mode='html'
-            )
-            print(f"📨 Yuborildi → {target_id}")
+            await send_queue.put((target_id, message_text))
 
     except Exception as e:
         print("❌ Xatolik:", e)
 
+# =================== HANDLER ===================
+@client.on(events.NewMessage(incoming=True))
+async def handler(event):
+    await process_message(event.message)
+
+# =================== SENDER WORKER ===================
+async def sender_worker():
+    last_sent_per_chat = {}
+    while True:
+        target_id, message_text = await send_queue.get()
+        try:
+            now = asyncio.get_running_loop().time()
+            last_sent = last_sent_per_chat.get(target_id, 0)
+            wait_needed = SEND_INTERVAL - (now - last_sent)
+            if wait_needed > 0:
+                await asyncio.sleep(wait_needed)
+
+            while True:
+                try:
+                    await client.send_message(
+                        target_id,
+                        message_text,
+                        parse_mode='html'
+                    )
+                    last_sent_per_chat[target_id] = asyncio.get_running_loop().time()
+                    print(f"📨 Yuborildi → {target_id}")
+                    break
+                except errors.FloodWaitError as e:
+                    wait_sec = e.seconds + 1
+                    print(f"⏳ FloodWait ({target_id}): {wait_sec}s kutilmoqda...")
+                    await asyncio.sleep(wait_sec)
+                except (errors.ServerError, errors.TimedOutError) as e:
+                    print(f"⚠️ Vaqtinchalik xatolik ({target_id}): {e}")
+                    await asyncio.sleep(5)
+                except Exception as e:
+                    print("❌ Xatolik:", e)
+                    break
+        finally:
+            send_queue.task_done()
+
+# =================== DIALOG SYNC ===================
+async def sync_dialogs(initial=False, limit=None):
+    for archived in (False, True):
+        try:
+            async for d in client.iter_dialogs(limit=limit, archived=archived, ignore_migrated=True):
+                if not (d.is_group or d.is_channel):
+                    continue
+                chat_id = d.id
+                if chat_id in SKIP_CHAT_IDS:
+                    continue
+
+                top_id = d.message.id if d.message else 0
+                if initial or chat_id not in last_top_msg:
+                    last_top_msg[chat_id] = top_id
+                    continue
+
+                prev_id = last_top_msg[chat_id]
+                if top_id > prev_id:
+                    try:
+                        missed = await client.get_messages(d.entity, min_id=prev_id, limit=50)
+                        for m in reversed(missed):
+                            await process_message(m)
+                    except errors.FloodWaitError as e:
+                        await asyncio.sleep(e.seconds + 1)
+                    except Exception as e:
+                        print(f"⚠️ Guruh sinxronizatsiya xatoligi ({chat_id}):", e)
+                    if top_id > last_top_msg.get(chat_id, 0):
+                        last_top_msg[chat_id] = top_id
+        except errors.FloodWaitError as e:
+            await asyncio.sleep(e.seconds + 1)
+        except Exception as e:
+            print("⚠️ Dialoglarni olishda xatolik:", e)
+
+async def sync_groups_loop():
+    cycle = 0
+    while True:
+        await asyncio.sleep(SYNC_INTERVAL)
+        cycle += 1
+        full_scan = (cycle % 12 == 0)
+        await sync_dialogs(initial=False, limit=None if full_scan else 100)
+
 # =================== START ===================
-print("🚕 Taxi bot ishga tushdi...")
-client.start()
-client.run_until_disconnected()
+async def main():
+    global send_queue
+    send_queue = asyncio.Queue()
+    await client.start()
+    print("🚕 Taxi bot ishga tushdi...")
+    await sync_dialogs(initial=True, limit=None)
+    print(f"📡 {len(last_top_msg)} ta guruh/kanal kuzatilmoqda")
+    sender_task = asyncio.create_task(sender_worker())
+    sync_task = asyncio.create_task(sync_groups_loop())
+    try:
+        await client.run_until_disconnected()
+    finally:
+        sender_task.cancel()
+        sync_task.cancel()
+
+client.loop.run_until_complete(main())
